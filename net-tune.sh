@@ -53,7 +53,7 @@ fi
 set -u
 
 # ============================= 全局常量与路径 =================================
-readonly SCRIPT_VERSION="1.1.0"
+readonly SCRIPT_VERSION="1.2.0"
 readonly REPO_URL="https://github.com/edmondxie779/linux-vps-network-tuning"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/edmondxie779/linux-vps-network-tuning/main/net-tune.sh"
 readonly INSTALL_BIN="/usr/local/bin/net-tune"
