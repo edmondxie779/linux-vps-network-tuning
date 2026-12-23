@@ -124,30 +124,38 @@ mark_warn() { printf '%s%s%s' "${C_YELLOW}" "$SYM_WARN" "${C_RESET}"; }
 str_width() {
     local s="$1"
     local LC_ALL=C
-    # 先剔除 ANSI 颜色转义序列，它们不占显示宽度
-    local esc_re=$'\033''\[[0-9;]*m'
-    while [[ "$s" =~ $esc_re ]]; do
-        s="${s/"${BASH_REMATCH[0]}"/}"
-    done
+    # 先剔除 ANSI 颜色转义序列，它们不占显示宽度 (无 ESC 字节时跳过正则循环)
+    if [[ "$s" == *$'\033'* ]]; then
+        local esc_re=$'\033''\[[0-9;]*m'
+        while [[ "$s" =~ $esc_re ]]; do
+            s="${s/"${BASH_REMATCH[0]}"/}"
+        done
+    fi
     local bytes="${#s}"
     local ascii="${s//[^ -~]/}"
     local non_ascii=$(( bytes - ${#ascii} ))
     STR_WIDTH=$(( ${#ascii} + non_ascii * 2 / 3 ))
 }
 
-# 按显示宽度右侧补齐空格 (修复 printf %-Ns 对中文按字节计数导致的错位)
-pad_to() {
+# 按显示宽度右侧补齐空格，结果写入全局变量 REPLY (避免 $(pad_to ...) 子 shell 开销)
+pad_to_v() {
     local s="$1"
     local width="$2"
     str_width "$s"
     local n=$(( width - STR_WIDTH ))
     [ "$n" -lt 0 ] && n=0
-    printf '%s%*s' "$s" "$n" ""
+    printf -v REPLY '%s%*s' "$s" "$n" ""
+}
+
+pad_to() {
+    pad_to_v "$1" "$2"
+    printf '%s' "$REPLY"
 }
 
 # 仪表盘的一行 "标签 : 值"
 kv_row() {
-    printf '  %s%s%s : %s\n' "${C_DIM}" "$(pad_to "$1" 16)" "${C_RESET}" "$2"
+    pad_to_v "$1" 16
+    printf '  %s%s%s : %s\n' "${C_DIM}" "$REPLY" "${C_RESET}" "$2"
 }
 
 section_title() {
@@ -169,14 +177,48 @@ INIT_SYSTEM="other"
 VIRT_TYPE="unknown"
 IS_CONTAINER=0
 IS_MUSL=0
-KERNEL_REL="$(uname -r 2>/dev/null || echo unknown)"
-ARCH="$(uname -m 2>/dev/null || echo unknown)"
+OS_TYPE="Linux"
+KERNEL_REL="unknown"
+ARCH="unknown"
+read -r OS_TYPE KERNEL_REL ARCH <<< "$(uname -srm 2>/dev/null || echo 'Linux unknown unknown')"
 CPU_CORES=1
+MEM_TOTAL_KB=0
 MEM_TOTAL_MB=512
+SWAP_TOTAL_KB=0
+SWAP_FREE_KB=0
+MEMINFO_LOADED=0
 PAGE_SIZE=4096
 PRIMARY_NIC=""
+DEFER_SYSTEMD_RELOAD=0
+
+# 单遍读取 /proc/meminfo，同时缓存 MemTotal / SwapTotal / SwapFree (0 fork)
+probe_meminfo() {
+    MEM_TOTAL_KB=0
+    SWAP_TOTAL_KB=0
+    SWAP_FREE_KB=0
+    MEMINFO_LOADED=0
+    [ -r /proc/meminfo ] || return 0
+    local key val _rest found=0
+    while read -r key val _rest; do
+        case "$key" in
+            MemTotal:)  MEM_TOTAL_KB="${val:-0}"; found=$(( found + 1 )) ;;
+            SwapTotal:) SWAP_TOTAL_KB="${val:-0}"; found=$(( found + 1 )) ;;
+            SwapFree:)  SWAP_FREE_KB="${val:-0}"; found=$(( found + 1 )) ;;
+        esac
+        [ "$found" -ge 3 ] && break
+    done < /proc/meminfo
+    MEMINFO_LOADED=1
+    if [[ "$MEM_TOTAL_KB" =~ ^[0-9]+$ ]] && [ "$MEM_TOTAL_KB" -gt 0 ]; then
+        MEM_TOTAL_MB=$(( MEM_TOTAL_KB / 1024 ))
+    fi
+    [ "${MEM_TOTAL_MB:-0}" -lt 64 ] 2>/dev/null && MEM_TOTAL_MB=512
+}
 
 detect_environment() {
+    IS_CONTAINER=0
+    IS_MUSL=0
+    PRIMARY_NIC=""
+
     # 1. 发行版检测
     if [ -r /etc/os-release ]; then
         # shellcheck disable=SC1091
@@ -214,17 +256,35 @@ detect_environment() {
         INIT_SYSTEM="other"
     fi
 
-    # 3. libc 检测 (Alpine musl 对 /etc/gai.conf 行为不同)
-    if [ "$OS_ID" = "alpine" ] || (command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl); then
+    # 3. libc 检测 (Alpine musl 对 /etc/gai.conf 行为不同；glibc 系统无 ld-musl 时跳过 ldd)
+    if [ "$OS_ID" = "alpine" ]; then
         IS_MUSL=1
+    elif compgen -G '/lib/ld-musl-*.so.1' >/dev/null 2>&1 || compgen -G '/usr/lib/ld-musl-*.so.1' >/dev/null 2>&1; then
+        if command -v ldd >/dev/null 2>&1; then
+            local ldd_out
+            ldd_out="$(ldd --version 2>&1 || true)"
+            case "$ldd_out" in *[Mm][Uu][Ss][Ll]*) IS_MUSL=1 ;; esac
+        else
+            IS_MUSL=1
+        fi
     fi
 
-    # 4. 虚拟化与容器检测
+    # 4. 虚拟化与容器检测 (systemd-detect-virt 仅调用一次，未知类型才回退二次判断)
     if command -v systemd-detect-virt >/dev/null 2>&1; then
         VIRT_TYPE="$(systemd-detect-virt 2>/dev/null || echo none)"
-        if systemd-detect-virt --container >/dev/null 2>&1; then
-            IS_CONTAINER=1
-        fi
+        case "$VIRT_TYPE" in
+            none|kvm|qemu|vmware|microsoft|xen|oracle|amazon|google|bhyve|bochs|parallels|powervm|zvm|acrn|qnx|apple|sre)
+                IS_CONTAINER=0
+                ;;
+            systemd-nspawn|lxc|lxc-libvirt|openvz|docker|podman|kubepods|containerd|rkt|wsl|proot|crio)
+                IS_CONTAINER=1
+                ;;
+            *)
+                if systemd-detect-virt --container >/dev/null 2>&1; then
+                    IS_CONTAINER=1
+                fi
+                ;;
+        esac
     else
         if [ -f /.dockerenv ]; then
             VIRT_TYPE="docker"
@@ -234,7 +294,7 @@ detect_environment() {
             IS_CONTAINER=1
         elif [ -r /sys/class/dmi/id/product_name ]; then
             local dmi
-            dmi="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
+            IFS= read -r dmi < /sys/class/dmi/id/product_name 2>/dev/null || dmi=""
             case "$dmi" in
                 *KVM*|*QEMU*|*Standard\ PC*) VIRT_TYPE="kvm" ;;
                 *VMware*) VIRT_TYPE="vmware" ;;
@@ -249,7 +309,7 @@ detect_environment() {
         fi
     fi
 
-    # 5. CPU、物理内存与内存页大小
+    # 5. CPU、物理内存/Swap 与内存页大小
     if command -v nproc >/dev/null 2>&1; then
         CPU_CORES="$(nproc 2>/dev/null || echo 1)"
     elif [ -r /proc/cpuinfo ]; then
@@ -257,21 +317,31 @@ detect_environment() {
     fi
     [ "${CPU_CORES:-0}" -lt 1 ] 2>/dev/null && CPU_CORES=1
 
-    if [ -r /proc/meminfo ]; then
-        local mem_kb
-        mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 524288)"
-        MEM_TOTAL_MB=$(( mem_kb / 1024 ))
-    fi
-    [ "${MEM_TOTAL_MB:-0}" -lt 64 ] 2>/dev/null && MEM_TOTAL_MB=512
+    probe_meminfo
 
-    PAGE_SIZE="$(getconf PAGESIZE 2>/dev/null || echo 4096)"
-    [ "${PAGE_SIZE:-0}" -lt 4096 ] 2>/dev/null && PAGE_SIZE=4096
+    case "$ARCH" in
+        x86_64|i386|i486|i586|i686)
+            PAGE_SIZE=4096
+            ;;
+        *)
+            PAGE_SIZE="$(getconf PAGESIZE 2>/dev/null || echo 4096)"
+            [ "${PAGE_SIZE:-0}" -lt 4096 ] 2>/dev/null && PAGE_SIZE=4096
+            ;;
+    esac
 
-    # 6. 主出站网卡检测
+    # 6. 主出站网卡检测 (纯 Bash 解析 ip route 输出，省去 awk)
     if command -v ip >/dev/null 2>&1; then
-        PRIMARY_NIC="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
-        if [ -z "$PRIMARY_NIC" ]; then
-            PRIMARY_NIC="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+        local route_out tok next_is_dev=0
+        route_out="$(ip -4 route show default 2>/dev/null || true)"
+        [ -z "$route_out" ] && route_out="$(ip -6 route show default 2>/dev/null || true)"
+        if [ -n "$route_out" ]; then
+            for tok in $route_out; do
+                if [ "$next_is_dev" -eq 1 ]; then
+                    PRIMARY_NIC="$tok"
+                    break
+                fi
+                [ "$tok" = "dev" ] && next_is_dev=1
+            done
         fi
     fi
     if [ -z "$PRIMARY_NIC" ] && [ -d /sys/class/net ]; then
@@ -286,8 +356,8 @@ detect_environment() {
 }
 
 check_os_compatibility() {
-    if [ "$(uname -s 2>/dev/null)" != "Linux" ]; then
-        log_err "当前系统不是 Linux ($(uname -s))，网络内核调优仅适用于 Linux VPS。"
+    if [ "$OS_TYPE" != "Linux" ]; then
+        log_err "当前系统不是 Linux (${OS_TYPE})，网络内核调优仅适用于 Linux VPS。"
         exit 1
     fi
 
@@ -359,25 +429,50 @@ ensure_runtime_tools() {
 }
 
 # ============================= 工具与备份函数 =================================
-human_bytes() {
-    local bytes="${1:-0}"
-    if [ "$bytes" -ge 1048576 ] 2>/dev/null; then
-        awk -v b="$bytes" 'BEGIN { printf "%.1f MiB", b/1048576 }'
-    elif [ "$bytes" -ge 1024 ] 2>/dev/null; then
-        awk -v b="$bytes" 'BEGIN { printf "%.1f KiB", b/1024 }'
+human_bytes_v() {
+    local bytes="${1:-0}" whole frac
+    if [[ "$bytes" =~ ^[0-9]+$ ]] && [ "$bytes" -ge 1048576 ]; then
+        whole=$(( bytes / 1048576 ))
+        frac=$(( ((bytes % 1048576) * 10 + 524288) / 1048576 ))
+        if [ "$frac" -eq 10 ]; then
+            whole=$(( whole + 1 ))
+            frac=0
+        fi
+        REPLY="${whole}.${frac} MiB"
+    elif [[ "$bytes" =~ ^[0-9]+$ ]] && [ "$bytes" -ge 1024 ]; then
+        whole=$(( bytes / 1024 ))
+        frac=$(( ((bytes % 1024) * 10 + 512) / 1024 ))
+        if [ "$frac" -eq 10 ]; then
+            whole=$(( whole + 1 ))
+            frac=0
+        fi
+        REPLY="${whole}.${frac} KiB"
     else
-        printf '%s B' "$bytes"
+        REPLY="${bytes} B"
+    fi
+}
+
+human_bytes() {
+    human_bytes_v "${1:-0}"
+    printf '%s' "$REPLY"
+}
+
+read_sysctl_v() {
+    local key="$1"
+    local path="/proc/sys/${key//.//}"
+    local -a _arr=()
+    if [ -r "$path" ]; then
+        local IFS=$' \t\n'
+        read -r -d '' -a _arr < "$path" || true
+        REPLY="${_arr[*]}"
+    else
+        REPLY="N/A"
     fi
 }
 
 read_sysctl() {
-    local key="$1"
-    local path="/proc/sys/${key//.//}"
-    if [ -r "$path" ]; then
-        tr '\t\n' '  ' < "$path" | sed 's/  */ /g; s/^ //; s/ $//'
-    else
-        printf 'N/A'
-    fi
+    read_sysctl_v "$1"
+    printf '%s' "$REPLY"
 }
 
 sysctl_writable() {
@@ -454,41 +549,68 @@ SNAPSHOT_KEYS=(
     net.netfilter.nf_conntrack_udp_timeout_stream
 )
 
+declare -A SNAPSHOT_MAP=()
+SNAPSHOT_LOADED=0
+
+load_snapshot_map() {
+    SNAPSHOT_MAP=()
+    if [ -f "$SYSCTL_SNAPSHOT" ]; then
+        local k v
+        while IFS='=' read -r k v; do
+            [ -n "$k" ] && [ -z "${SNAPSHOT_MAP[$k]+x}" ] && SNAPSHOT_MAP["$k"]="$v"
+        done < "$SYSCTL_SNAPSHOT"
+    fi
+    SNAPSHOT_LOADED=1
+}
+
 # 将某个键的「调优前原始值」记入快照 (每个键只记录一次)。
 # 每次写入参数前都会调用，因此后来才出现的键 (如之后才加载的 nf_conntrack) 也能被完整回滚。
 snapshot_key() {
     local key="$1"
     [ -f "$SYSCTL_SNAPSHOT" ] || return 0
-    grep -q "^${key}=" "$SYSCTL_SNAPSHOT" 2>/dev/null && return 0
-    local val
-    val="$(read_sysctl "$key")"
-    [ "$val" != "N/A" ] && printf '%s=%s\n' "$key" "$val" >> "$SYSCTL_SNAPSHOT"
+    [ "$SNAPSHOT_LOADED" -eq 1 ] || load_snapshot_map
+    [ -n "${SNAPSHOT_MAP[$key]+x}" ] && return 0
+    read_sysctl_v "$key"
+    if [ "$REPLY" != "N/A" ]; then
+        SNAPSHOT_MAP["$key"]="$REPLY"
+        printf '%s=%s\n' "$key" "$REPLY" >> "$SYSCTL_SNAPSHOT"
+    fi
     return 0
 }
 
-# 读取某个键调优前的原始值 (快照优先，否则取当前值)
-baseline_value() {
+# 读取某个键调优前的原始值 (快照优先，否则取当前值)，结果写入 REPLY
+baseline_value_v() {
     local key="$1"
-    local val=""
     if [ -f "$SYSCTL_SNAPSHOT" ]; then
-        val="$(grep "^${key}=" "$SYSCTL_SNAPSHOT" 2>/dev/null | head -n 1 | cut -d= -f2-)"
+        [ "$SNAPSHOT_LOADED" -eq 1 ] || load_snapshot_map
+        if [ -n "${SNAPSHOT_MAP[$key]+x}" ] && [ -n "${SNAPSHOT_MAP[$key]}" ]; then
+            REPLY="${SNAPSHOT_MAP[$key]}"
+            return 0
+        fi
     fi
-    [ -z "$val" ] && val="$(read_sysctl "$key")"
-    printf '%s' "$val"
+    read_sysctl_v "$key"
 }
 
-# 「只升不降」：返回 max(系统原始值, 目标值)。
+baseline_value() {
+    baseline_value_v "$1"
+    printf '%s' "$REPLY"
+}
+
+# 「只升不降」：将 max(系统原始值, 目标值) 写入 REPLY。
 # 避免把 systemd 默认的 fs.nr_open=1073741816 / fs.file-max=LONG_MAX 等更大的值反向调低。
-raise_value() {
+raise_value_v() {
     local key="$1"
     local target="$2"
-    local base
-    base="$(baseline_value "$key")"
-    if printf '%s' "$base" | grep -qE '^[0-9]{1,19}$' && [ "$base" -gt "$target" ] 2>/dev/null; then
-        printf '%s' "$base"
-    else
-        printf '%s' "$target"
+    baseline_value_v "$key"
+    if [[ "$REPLY" =~ ^[0-9]{1,19}$ ]] && [ "$REPLY" -gt "$target" ] 2>/dev/null; then
+        return 0
     fi
+    REPLY="$target"
+}
+
+raise_value() {
+    raise_value_v "$1" "$2"
+    printf '%s' "$REPLY"
 }
 
 ensure_initial_backup() {
@@ -496,6 +618,10 @@ ensure_initial_backup() {
     if [ ! -f "$SYSCTL_SNAPSHOT" ]; then
         log_info "首次调优：正在创建系统初始参数快照 (${BACKUP_DIR})..."
         : > "$SYSCTL_SNAPSHOT"
+        SNAPSHOT_MAP=()
+        SNAPSHOT_LOADED=1
+    else
+        [ "$SNAPSHOT_LOADED" -eq 1 ] || load_snapshot_map
     fi
     # 首次创建，或为旧版本快照补齐新增的键 (已存在的键不会被覆盖)
     local k
@@ -559,9 +685,17 @@ persist_kernel_modules() {
 }
 
 ensure_bbr_available() {
-    modprobe tcp_bbr >/dev/null 2>&1 || true
     local avail
-    avail="$(read_sysctl net.ipv4.tcp_available_congestion_control)"
+    read_sysctl_v net.ipv4.tcp_available_congestion_control
+    avail="$REPLY"
+    case " $avail " in
+        *" bbr "*)
+            return 0
+            ;;
+    esac
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    read_sysctl_v net.ipv4.tcp_available_congestion_control
+    avail="$REPLY"
     case " $avail " in
         *" bbr "*)
             return 0
@@ -577,11 +711,19 @@ ensure_qdisc_available() {
     local target_qdisc="$1"
     local allow_install="${2:-1}"
     local prev_qdisc
-    prev_qdisc="$(read_sysctl net.core.default_qdisc)"
+    read_sysctl_v net.core.default_qdisc
+    prev_qdisc="$REPLY"
+    [ "$prev_qdisc" = "$target_qdisc" ] && return 0
+
+    local qdisc_path="/proc/sys/net/core/default_qdisc"
+    if [ -w "$qdisc_path" ] && printf '%s' "$target_qdisc" > "$qdisc_path" 2>/dev/null; then
+        [ "$prev_qdisc" != "N/A" ] && printf '%s' "$prev_qdisc" > "$qdisc_path" 2>/dev/null || true
+        return 0
+    fi
 
     modprobe "sch_${target_qdisc}" >/dev/null 2>&1 || true
-    if sysctl -w "net.core.default_qdisc=${target_qdisc}" >/dev/null 2>&1; then
-        [ "$prev_qdisc" != "N/A" ] && sysctl -w "net.core.default_qdisc=${prev_qdisc}" >/dev/null 2>&1 || true
+    if [ -w "$qdisc_path" ] && printf '%s' "$target_qdisc" > "$qdisc_path" 2>/dev/null; then
+        [ "$prev_qdisc" != "N/A" ] && printf '%s' "$prev_qdisc" > "$qdisc_path" 2>/dev/null || true
         return 0
     fi
 
@@ -769,15 +911,20 @@ calc_mem_triplet() {
 }
 
 # 将 "low pressure high" 页数三元组转换为 MiB 便于展示
-mem_triplet_mib() {
+mem_triplet_mib_v() {
     local triplet="$1"
     local a b c
     read -r a b c <<< "$triplet"
-    if printf '%s' "${a:-x}${b:-x}${c:-x}" | grep -qE '^[0-9]+$'; then
-        printf '%s / %s / %s MiB' "$(( a * PAGE_SIZE / 1048576 ))" "$(( b * PAGE_SIZE / 1048576 ))" "$(( c * PAGE_SIZE / 1048576 ))"
+    if [[ "${a:-x}${b:-x}${c:-x}" =~ ^[0-9]+$ ]]; then
+        REPLY="$(( a * PAGE_SIZE / 1048576 )) / $(( b * PAGE_SIZE / 1048576 )) / $(( c * PAGE_SIZE / 1048576 )) MiB"
     else
-        printf '%s' "$triplet"
+        REPLY="$triplet"
     fi
+}
+
+mem_triplet_mib() {
+    mem_triplet_mib_v "$1"
+    printf '%s' "$REPLY"
 }
 
 # 安全写入 sysctl 键值（自动忽略当前内核不支持或容器只读的键，杜绝 sysctl 报错）
@@ -802,7 +949,8 @@ append_sysctl_raise() {
     local val="$3"
     sysctl_writable "$key" || return 0
     snapshot_key "$key"
-    append_sysctl_if_supported "$file" "$key" "$(raise_value "$key" "$val")"
+    raise_value_v "$key" "$val"
+    append_sysctl_if_supported "$file" "$key" "$REPLY"
 }
 
 # 运行时直接写入单个参数 (同样先记入快照，容量类可选只升不降)
@@ -812,7 +960,10 @@ sysctl_set_live() {
     local mode="${3:-exact}"   # exact | raise
     sysctl_writable "$key" || return 0
     snapshot_key "$key"
-    [ "$mode" = "raise" ] && val="$(raise_value "$key" "$val")"
+    if [ "$mode" = "raise" ]; then
+        raise_value_v "$key" "$val"
+        val="$REPLY"
+    fi
     sysctl -w "${key}=${val}" >/dev/null 2>&1 || true
 }
 
@@ -822,17 +973,21 @@ verify_written_sysctl() {
     local total="${#WRITTEN_KEYS[@]}"
     [ "$total" -eq 0 ] && return 0
 
-    local -a failed=() conflicts=()
-    local item key want got
+    local -a failed=() conflicts=() _parts=()
+    local -A written_set=() seen_conflict=()
+    local item key want got IFS_ORIG="$IFS"
     for item in "${WRITTEN_KEYS[@]}"; do
         key="${item%%=*}"
-        want="$(printf '%s' "${item#*=}" | tr -s ' \t' ' ')"
-        got="$(read_sysctl "$key")"
+        written_set["$key"]=1
+        IFS=$' \t\n' read -r -a _parts <<< "${item#*=}"
+        IFS=' '; want="${_parts[*]}"; IFS="$IFS_ORIG"
+        read_sysctl_v "$key"
+        got="$REPLY"
         [ "$got" != "$want" ] && failed+=("${key} (期望 ${want}，实际 ${got})")
     done
 
     # 开机时 sysctl.d 按文件名排序加载，/etc/sysctl.conf 最后加载：排在本脚本文件之后的同名键会覆盖本脚本
-    local own_base="${own_file##*/}" f base
+    local own_base="${own_file##*/}" f base line ckey
     local -a later_files=()
     for f in /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /lib/sysctl.d/*.conf; do
         [ -f "$f" ] || continue
@@ -842,13 +997,22 @@ verify_written_sysctl() {
     done
     [ -f /etc/sysctl.conf ] && later_files+=("/etc/sysctl.conf")
     if [ "${#later_files[@]}" -gt 0 ]; then
-        for item in "${WRITTEN_KEYS[@]}"; do
-            key="${item%%=*}"
-            for f in "${later_files[@]}"; do
-                if grep -qE "^[[:space:]]*-?${key//./[./]}[[:space:]]*=" "$f" 2>/dev/null; then
-                    conflicts+=("${key}  ←  ${f}")
+        # 每个候选配置文件仅单遍读取一次，替代 O(键数×文件数) 的 grep 进程开销
+        for f in "${later_files[@]}"; do
+            [ -r "$f" ] || continue
+            while IFS= read -r line || [ -n "$line" ]; do
+                line="${line#"${line%%[![:space:]]*}"}"
+                case "$line" in ''|'#'*|';'*) continue ;; esac
+                [[ "$line" == *=* ]] || continue
+                ckey="${line%%=*}"
+                ckey="${ckey%"${ckey##*[![:space:]]}"}"
+                ckey="${ckey#-}"
+                ckey="${ckey//\//.}"
+                if [ -n "${written_set[$ckey]+x}" ] && [ -z "${seen_conflict[${ckey}|${f}]+x}" ]; then
+                    seen_conflict["${ckey}|${f}"]=1
+                    conflicts+=("${ckey}  ←  ${f}")
                 fi
-            done
+            done < "$f"
         done
     fi
 
@@ -891,7 +1055,8 @@ apply_network_profile() {
     # 选择并验证拥塞控制与队列调度
     local cc="bbr"
     if ! ensure_bbr_available; then
-        cc="$(read_sysctl net.ipv4.tcp_congestion_control)"
+        read_sysctl_v net.ipv4.tcp_congestion_control
+        cc="$REPLY"
     fi
 
     # 默认统一使用 fq：开销低、支持 BBR 节拍与 EDT (SO_TXTIME)，QUIC 协议栈也能直接受益；
@@ -929,13 +1094,22 @@ EOF
     printf '\n' >> "$SYSCTL_MAIN"
 
     # 2. TCP / UDP 缓冲区与水位
+    # tcp_rmem 中值保持只升不降且至少 131072 (现代内核默认值，避免硬编码 87380 反向调低)
+    local tcp_rmem_def=131072 _rmin="" _rdef="" _rmax=""
+    baseline_value_v "net.ipv4.tcp_rmem"
+    read -r _rmin _rdef _rmax <<< "$REPLY"
+    if [[ "${_rdef:-}" =~ ^[0-9]+$ ]] && [ "$_rdef" -gt "$tcp_rmem_def" ]; then
+        tcp_rmem_def="$_rdef"
+    fi
+    [ "$tcp_rmem_def" -gt "$CALC_MAX_BUF" ] && tcp_rmem_def="$CALC_MAX_BUF"
+
     printf '# --- 2. TCP / UDP 缓冲区 (BDP 与内存保护自适应) ---\n' >> "$SYSCTL_MAIN"
     append_sysctl_if_supported "$SYSCTL_MAIN" "net.core.rmem_max" "$CALC_MAX_BUF"
     append_sysctl_if_supported "$SYSCTL_MAIN" "net.core.wmem_max" "$CALC_MAX_BUF"
     append_sysctl_if_supported "$SYSCTL_MAIN" "net.core.rmem_default" "$CALC_DEF_RMEM"
     append_sysctl_if_supported "$SYSCTL_MAIN" "net.core.wmem_default" "$CALC_DEF_WMEM"
     append_sysctl_raise "$SYSCTL_MAIN" "net.core.optmem_max" "262144"
-    append_sysctl_if_supported "$SYSCTL_MAIN" "net.ipv4.tcp_rmem" "4096 87380 ${CALC_MAX_BUF}"
+    append_sysctl_if_supported "$SYSCTL_MAIN" "net.ipv4.tcp_rmem" "4096 ${tcp_rmem_def} ${CALC_MAX_BUF}"
     append_sysctl_if_supported "$SYSCTL_MAIN" "net.ipv4.tcp_wmem" "4096 65536 ${CALC_MAX_BUF}"
     append_sysctl_if_supported "$SYSCTL_MAIN" "net.ipv4.tcp_mem" "$CALC_TCP_MEM"
     append_sysctl_if_supported "$SYSCTL_MAIN" "net.ipv4.udp_mem" "$CALC_UDP_MEM"
@@ -1103,7 +1277,9 @@ EOF
 [Manager]
 DefaultLimitNOFILE=${TARGET_NOFILE}
 EOF
-        systemctl daemon-reexec >/dev/null 2>&1 || systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ "$DEFER_SYSTEMD_RELOAD" -eq 0 ]; then
+            systemctl daemon-reexec >/dev/null 2>&1 || systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
     elif [ "$INIT_SYSTEM" = "openrc" ]; then
         if [ -f /etc/rc.conf ]; then
             backup_file_once /etc/rc.conf
@@ -1131,8 +1307,8 @@ EOF
 # 优先读取 /sys/devices/system/cpu/online (如 "0-3,6-7")，避免离线 CPU 被写入 RPS 掩码
 generate_cpu_bitmask() {
     local list=""
-    [ -r /sys/devices/system/cpu/online ] && list="$(cat /sys/devices/system/cpu/online 2>/dev/null)"
-    printf '%s' "$list" | grep -qE '^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$' || list="0-$(( CPU_CORES - 1 ))"
+    [ -r /sys/devices/system/cpu/online ] && IFS= read -r list < /sys/devices/system/cpu/online 2>/dev/null || list=""
+    [[ "$list" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || list="0-$(( CPU_CORES - 1 ))"
 
     local -a words=() parts=()
     local part a b i w max_w=0
@@ -1152,9 +1328,11 @@ generate_cpu_bitmask() {
     local out=""
     for (( w = max_w; w >= 0; w-- )); do
         if [ -z "$out" ]; then
-            out="$(printf '%x' "${words[w]:-0}")"
+            printf -v out '%x' "${words[w]:-0}"
         else
-            out="${out},$(printf '%08x' "${words[w]:-0}")"
+            local _hex
+            printf -v _hex '%08x' "${words[w]:-0}"
+            out="${out},${_hex}"
         fi
     done
     printf '%s' "${out:-1}"
@@ -1177,7 +1355,8 @@ apply_nic_tuning() {
     ensure_initial_backup
 
     local cur_qdisc
-    cur_qdisc="$(read_sysctl net.core.default_qdisc)"
+    read_sysctl_v net.core.default_qdisc
+    cur_qdisc="$REPLY"
     [ "$cur_qdisc" = "N/A" ] && cur_qdisc="fq"
 
     local cpu_mask rx_count tx_count enable_rps=0
@@ -1256,7 +1435,9 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ "$DEFER_SYSTEMD_RELOAD" -eq 0 ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
         systemctl enable net-tune-nic.service >/dev/null 2>&1 || true
     elif [ "$INIT_SYSTEM" = "openrc" ]; then
         mkdir -p /etc/local.d
@@ -1291,7 +1472,8 @@ get_rps_status() {
     local q val
     for q in /sys/class/net/"${PRIMARY_NIC}"/queues/rx-*; do
         [ -r "$q/rps_cpus" ] || continue
-        val="$(tr -d ',0\n' < "$q/rps_cpus" 2>/dev/null)"
+        IFS= read -r val < "$q/rps_cpus" 2>/dev/null || continue
+        val="${val//[,0]/}"
         if [ -n "$val" ]; then
             printf '已启用'
             return
@@ -1378,16 +1560,26 @@ EOF
 }
 
 # 3. IPv4 / IPv6 出站优先级切换 (/etc/gai.conf)
-get_ip_preference() {
+get_ip_preference_v() {
     if [ "$IS_MUSL" -eq 1 ]; then
-        printf '双栈默认 (Alpine musl 不读取 gai.conf)'
+        REPLY="双栈默认 (Alpine musl 不读取 gai.conf)"
         return
     fi
-    if [ -f /etc/gai.conf ] && grep -qE '^[[:space:]]*precedence[[:space:]]+::ffff:0:0/96[[:space:]]+100' /etc/gai.conf; then
-        printf 'IPv4 优先'
-    else
-        printf 'IPv6 优先 (系统默认)'
+    if [ -r /etc/gai.conf ]; then
+        local line
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*precedence[[:space:]]+::ffff:0:0/96[[:space:]]+100 ]]; then
+                REPLY="IPv4 优先"
+                return
+            fi
+        done < /etc/gai.conf
     fi
+    REPLY="IPv6 优先 (系统默认)"
+}
+
+get_ip_preference() {
+    get_ip_preference_v
+    printf '%s' "$REPLY"
 }
 
 set_ip_preference() {
@@ -1426,7 +1618,7 @@ create_swap_file() {
         return 1
     fi
 
-    if ! printf '%s' "$size_mb" | grep -qE '^[0-9]+$' || [ "$size_mb" -lt 128 ]; then
+    if ! [[ "$size_mb" =~ ^[0-9]+$ ]] || [ "$size_mb" -lt 128 ]; then
         log_err "请输入有效的 Swap 大小 (>= 128 MiB)。"
         return 1
     fi
@@ -1524,8 +1716,7 @@ rollback_all() {
     if [ "$INIT_SYSTEM" = "systemd" ] && [ -f "$SYSTEMD_NIC_SVC" ]; then
         systemctl disable net-tune-nic.service >/dev/null 2>&1 || true
         rm -f "$SYSTEMD_NIC_SVC"
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl daemon-reexec >/dev/null 2>&1 || true
+        systemctl daemon-reexec >/dev/null 2>&1 || systemctl daemon-reload >/dev/null 2>&1 || true
     fi
 
     # 2. 还原修改过的系统配置文件 (/etc/gai.conf, /etc/rc.conf)
@@ -1544,6 +1735,8 @@ rollback_all() {
             sysctl -w "${key}=${val}" >/dev/null 2>&1 || true
         done < "$SYSCTL_SNAPSHOT"
     fi
+    SNAPSHOT_MAP=()
+    SNAPSHOT_LOADED=0
     reload_all_sysctl
 
     # 4. 让内核按恢复后的 default_qdisc 重新挂载默认队列 (多队列网卡自动恢复 mq)，并还原发送队列长度
@@ -1563,11 +1756,23 @@ probe_live_qdisc() {
     LIVE_QDISC_LEAF=""
     LIVE_QDISC_DESC="N/A"
     [ -n "$PRIMARY_NIC" ] && command -v tc >/dev/null 2>&1 || return 0
-    local root_kind child_kind ntx
-    root_kind="$(tc qdisc show dev "$PRIMARY_NIC" root 2>/dev/null | awk 'NR==1 {print $2}')"
+    local tc_out line root_kind="" child_kind="" ntx
+    local -a fields=()
+    tc_out="$(tc qdisc show dev "$PRIMARY_NIC" 2>/dev/null || true)"
+    [ -z "$tc_out" ] && return 0
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        if [ -z "$root_kind" ] && [[ "$line" == *" root"* ]]; then
+            read -r -a fields <<< "$line"
+            root_kind="${fields[1]:-}"
+        elif [ -z "$child_kind" ] && [[ "$line" == *" parent "* ]]; then
+            read -r -a fields <<< "$line"
+            child_kind="${fields[1]:-}"
+        fi
+        [ -n "$root_kind" ] && [ -n "$child_kind" ] && break
+    done <<< "$tc_out"
     [ -z "$root_kind" ] && return 0
     if [ "$root_kind" = "mq" ] || [ "$root_kind" = "mqprio" ]; then
-        child_kind="$(tc qdisc show dev "$PRIMARY_NIC" 2>/dev/null | awk '$0 ~ / parent / {print $2; exit}')"
         ntx="$(nic_queue_count tx)"
         LIVE_QDISC_LEAF="${child_kind:-$root_kind}"
         LIVE_QDISC_DESC="${root_kind} × ${ntx} (${child_kind:-?})"
@@ -1577,83 +1782,166 @@ probe_live_qdisc() {
     fi
 }
 
-get_swap_summary() {
+get_swap_summary_v() {
     if [ -r /proc/meminfo ]; then
-        local total_kb free_kb used_mb total_mb
-        total_kb="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
-        free_kb="$(awk '/^SwapFree:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
-        if [ "${total_kb:-0}" -eq 0 ]; then
-            printf '未启用 (swappiness=%s)' "$(read_sysctl vm.swappiness)"
+        [ "$MEMINFO_LOADED" -eq 1 ] || probe_meminfo
+        local swappiness
+        read_sysctl_v vm.swappiness
+        swappiness="$REPLY"
+        if [ "${SWAP_TOTAL_KB:-0}" -eq 0 ] 2>/dev/null; then
+            REPLY="未启用 (swappiness=${swappiness})"
         else
-            total_mb=$(( total_kb / 1024 ))
-            used_mb=$(( (total_kb - free_kb) / 1024 ))
-            printf '%s / %s MiB (swappiness=%s)' "$used_mb" "$total_mb" "$(read_sysctl vm.swappiness)"
+            local total_mb=$(( SWAP_TOTAL_KB / 1024 ))
+            local used_mb=$(( (SWAP_TOTAL_KB - SWAP_FREE_KB) / 1024 ))
+            REPLY="${used_mb} / ${total_mb} MiB (swappiness=${swappiness})"
         fi
     else
-        printf 'N/A'
+        REPLY="N/A"
     fi
 }
 
-# Conntrack 使用率 (百分比，未加载时为空)
-conntrack_usage_pct() {
+get_swap_summary() {
+    get_swap_summary_v
+    printf '%s' "$REPLY"
+}
+
+# Conntrack 使用率 (百分比，未加载时为空)。支持传入已读取的 cur / max 避免重复读取。
+conntrack_usage_pct_v() {
+    REPLY=""
     [ -r /proc/sys/net/netfilter/nf_conntrack_max ] || return 0
-    local cur max
-    cur="$(read_sysctl net.netfilter.nf_conntrack_count)"
-    max="$(read_sysctl net.netfilter.nf_conntrack_max)"
-    if printf '%s%s' "$cur" "$max" | grep -qE '^[0-9]+$' && [ "$max" -gt 0 ]; then
-        printf '%s' "$(( cur * 100 / max ))"
+    local cur="${1:-}" max="${2:-}"
+    if [ -z "$cur" ]; then
+        read_sysctl_v net.netfilter.nf_conntrack_count
+        cur="$REPLY"
+    fi
+    if [ -z "$max" ]; then
+        read_sysctl_v net.netfilter.nf_conntrack_max
+        max="$REPLY"
+    fi
+    REPLY=""
+    if [[ "$cur" =~ ^[0-9]+$ ]] && [[ "$max" =~ ^[0-9]+$ ]] && [ "$max" -gt 0 ]; then
+        REPLY="$(( cur * 100 / max ))"
+    fi
+}
+
+conntrack_usage_pct() {
+    conntrack_usage_pct_v "${1:-}" "${2:-}"
+    printf '%s' "$REPLY"
+}
+
+get_conntrack_summary_v() {
+    if [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
+        local cur max pct
+        read_sysctl_v net.netfilter.nf_conntrack_count
+        cur="$REPLY"
+        read_sysctl_v net.netfilter.nf_conntrack_max
+        max="$REPLY"
+        conntrack_usage_pct_v "$cur" "$max"
+        pct="$REPLY"
+        if [ -n "$pct" ] && [ "$pct" -ge 80 ]; then
+            REPLY="${cur} / ${max} (${C_RED}${pct}%${C_RESET}) $(mark_bad)"
+        else
+            REPLY="${cur} / ${max} (${pct:-0}%)"
+        fi
+    else
+        REPLY="未加载 (无状态低开销)"
     fi
 }
 
 get_conntrack_summary() {
-    if [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
-        local cur max pct
-        cur="$(read_sysctl net.netfilter.nf_conntrack_count)"
-        max="$(read_sysctl net.netfilter.nf_conntrack_max)"
-        pct="$(conntrack_usage_pct)"
-        if [ -n "$pct" ] && [ "$pct" -ge 80 ]; then
-            printf '%s / %s (%s%s%%%s) %s' "$cur" "$max" "${C_RED}" "$pct" "${C_RESET}" "$(mark_bad)"
-        else
-            printf '%s / %s (%s%%)' "$cur" "$max" "${pct:-0}"
-        fi
-    else
-        printf '未加载 (无状态低开销)'
-    fi
+    get_conntrack_summary_v
+    printf '%s' "$REPLY"
 }
 
-# 从 /proc/net/sockstat 读取协议栈实时占用。设置 SOCK_TCP_INUSE / SOCK_TCP_TW / SOCK_TCP_MEM / SOCK_UDP_MEM (页)
+# 从 /proc/net/sockstat 单遍读取协议栈实时占用 (0 fork)。
+# 设置 SOCK_TCP_INUSE / SOCK_TCP_TW / SOCK_TCP_MEM / SOCK_UDP_MEM (页)
 SOCK_TCP_INUSE="0"; SOCK_TCP_TW="0"; SOCK_TCP_MEM="0"; SOCK_UDP_MEM="0"
 probe_sockstat() {
+    SOCK_TCP_INUSE="0"; SOCK_TCP_TW="0"; SOCK_TCP_MEM="0"; SOCK_UDP_MEM="0"
     [ -r /proc/net/sockstat ] || return 0
-    local line
-    line="$(awk '/^TCP:/ { for (i = 2; i < NF; i += 2) v[$i] = $(i + 1); print v["inuse"]+0, v["tw"]+0, v["mem"]+0 }' /proc/net/sockstat 2>/dev/null)"
-    read -r SOCK_TCP_INUSE SOCK_TCP_TW SOCK_TCP_MEM <<< "${line:-0 0 0}"
-    SOCK_UDP_MEM="$(awk '/^UDP:/ { for (i = 2; i < NF; i += 2) if ($i == "mem") print $(i + 1)+0 }' /proc/net/sockstat 2>/dev/null)"
-    SOCK_UDP_MEM="${SOCK_UDP_MEM:-0}"
+    local line i n
+    local -a fields=()
+    while IFS= read -r line; do
+        case "$line" in
+            TCP:*)
+                read -r -a fields <<< "$line"
+                n="${#fields[@]}"
+                for (( i = 1; i + 1 < n; i += 2 )); do
+                    case "${fields[i]}" in
+                        inuse) SOCK_TCP_INUSE=$(( fields[i+1] + 0 )) ;;
+                        tw)    SOCK_TCP_TW=$(( fields[i+1] + 0 )) ;;
+                        mem)   SOCK_TCP_MEM=$(( fields[i+1] + 0 )) ;;
+                    esac
+                done
+                ;;
+            UDP:*)
+                read -r -a fields <<< "$line"
+                n="${#fields[@]}"
+                for (( i = 1; i + 1 < n; i += 2 )); do
+                    if [ "${fields[i]}" = "mem" ]; then
+                        SOCK_UDP_MEM=$(( fields[i+1] + 0 ))
+                        break
+                    fi
+                done
+                ;;
+        esac
+    done < /proc/net/sockstat
+}
+
+pages_to_mib_v() {
+    local pages="${1:-0}"
+    if ! [[ "$pages" =~ ^[0-9]+$ ]]; then
+        REPLY="$pages"
+        return
+    fi
+    local pp_mib=$(( 1048576 / PAGE_SIZE )) whole frac
+    if [ "$pp_mib" -gt 0 ] && [ $(( pp_mib * PAGE_SIZE )) -eq 1048576 ]; then
+        whole=$(( pages / pp_mib ))
+        frac=$(( ((pages % pp_mib) * 10 + pp_mib / 2) / pp_mib ))
+    else
+        local bytes=$(( pages * PAGE_SIZE ))
+        whole=$(( bytes / 1048576 ))
+        frac=$(( ((bytes % 1048576) * 10 + 524288) / 1048576 ))
+    fi
+    if [ "$frac" -eq 10 ]; then
+        whole=$(( whole + 1 ))
+        frac=0
+    fi
+    REPLY="${whole}.${frac} MiB"
 }
 
 pages_to_mib() {
-    local pages="$1"
-    printf '%s' "$pages" | grep -qE '^[0-9]+$' || { printf '%s' "$pages"; return; }
-    awk -v p="$pages" -v s="$PAGE_SIZE" 'BEGIN { printf "%.1f MiB", p * s / 1048576 }'
+    pages_to_mib_v "${1:-0}"
+    printf '%s' "$REPLY"
 }
 
-fmt_limit() {
+fmt_limit_v() {
     local v="$1"
-    if printf '%s' "$v" | grep -qE '^[0-9]+$' && [ "${#v}" -ge 18 ]; then
-        printf '不限 (LONG_MAX)'
+    if [[ "$v" =~ ^[0-9]+$ ]] && [ "${#v}" -ge 18 ]; then
+        REPLY="不限 (LONG_MAX)"
     else
-        printf '%s' "$v"
+        REPLY="$v"
     fi
 }
 
-# 体检：收集异常与建议到 HEALTH_ITEMS
+fmt_limit() {
+    fmt_limit_v "$1"
+    printf '%s' "$REPLY"
+}
+
+# 体检：收集异常与建议到 HEALTH_ITEMS (可传入已读取的 cc / qdisc / tcp_press 避免重复读取)
 HEALTH_ITEMS=()
 collect_health() {
     HEALTH_ITEMS=()
-    local cc qdisc ulimit_n pct swap_kb tcp_press
-    cc="$(read_sysctl net.ipv4.tcp_congestion_control)"
-    qdisc="$(read_sysctl net.core.default_qdisc)"
+    local cc="${1:-}" qdisc="${2:-}" tcp_press="${3:-}" ulimit_n pct
+    if [ -z "$cc" ]; then
+        read_sysctl_v net.ipv4.tcp_congestion_control
+        cc="$REPLY"
+    fi
+    if [ -z "$qdisc" ]; then
+        read_sysctl_v net.core.default_qdisc
+        qdisc="$REPLY"
+    fi
     [ "$cc" != "bbr" ] && HEALTH_ITEMS+=("拥塞控制为 ${cc}，未启用 BBR → 菜单 1 一键调优")
     case "$qdisc" in
         fq|cake|fq_pie|fq_codel) ;;
@@ -1663,7 +1951,7 @@ collect_health() {
         && [ "$LIVE_QDISC_LEAF" != "noqueue" ]; then
         HEALTH_ITEMS+=("网卡实时队列 (${LIVE_QDISC_LEAF}) 与 default_qdisc (${qdisc}) 不一致 → 菜单 5 重新应用网卡优化")
     fi
-    ulimit_n="$(ulimit -n 2>/dev/null || echo 0)"
+    ulimit_n="${4:-$(ulimit -n 2>/dev/null || echo 0)}"
     if [ "$ulimit_n" != "unlimited" ] && [ "${ulimit_n:-0}" -lt 65535 ] 2>/dev/null; then
         if [ -f "$LIMITS_CONF" ]; then
             HEALTH_ITEMS+=("当前会话 ulimit -n=${ulimit_n}，重新登录 SSH / 重启服务后生效")
@@ -1671,23 +1959,31 @@ collect_health() {
             HEALTH_ITEMS+=("当前会话 ulimit -n=${ulimit_n} 偏低，高并发代理易出现 too many open files → 菜单 5")
         fi
     fi
-    pct="$(conntrack_usage_pct)"
+    conntrack_usage_pct_v
+    pct="$REPLY"
     if [ -n "$pct" ] && [ "$pct" -ge 80 ]; then
         HEALTH_ITEMS+=("Conntrack 跟踪表使用率 ${pct}%，接近满表丢包 → 菜单 6 扩容")
     fi
-    tcp_press="$(read_sysctl net.ipv4.tcp_mem | awk '{print $2}')"
-    if printf '%s' "${tcp_press:-x}" | grep -qE '^[0-9]+$' && [ "${SOCK_TCP_MEM:-0}" -ge "$tcp_press" ]; then
-        HEALTH_ITEMS+=("TCP 协议栈内存已超过压力线 ($(pages_to_mib "$SOCK_TCP_MEM") ≥ $(pages_to_mib "$tcp_press"))，内核正在压缩缓冲")
+    if [ -z "$tcp_press" ]; then
+        read_sysctl_v net.ipv4.tcp_mem
+        read -r _ tcp_press _ <<< "$REPLY"
     fi
-    swap_kb="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
-    if [ "${swap_kb:-0}" -eq 0 ] && [ "$MEM_TOTAL_MB" -le 1200 ] && [ "$IS_CONTAINER" -eq 0 ]; then
+    if [[ "${tcp_press:-x}" =~ ^[0-9]+$ ]] && [ "${SOCK_TCP_MEM:-0}" -ge "$tcp_press" ]; then
+        local cur_m press_m
+        pages_to_mib_v "$SOCK_TCP_MEM"; cur_m="$REPLY"
+        pages_to_mib_v "$tcp_press"; press_m="$REPLY"
+        HEALTH_ITEMS+=("TCP 协议栈内存已超过压力线 (${cur_m} ≥ ${press_m})，内核正在压缩缓冲")
+    fi
+    [ "$MEMINFO_LOADED" -eq 1 ] || probe_meminfo
+    if [ "${SWAP_TOTAL_KB:-0}" -eq 0 ] 2>/dev/null && [ "$MEM_TOTAL_MB" -le 1200 ] && [ "$IS_CONTAINER" -eq 0 ]; then
         HEALTH_ITEMS+=("${MEM_TOTAL_MB} MiB 小内存机器未启用 Swap，高峰期有 OOM 风险 → 菜单 9")
     fi
     return 0
 }
 
 param_row() {
-    printf '  %s = %s\n' "$(pad_to "$1" 42)" "$2"
+    pad_to_v "$1" 42
+    printf '  %s = %s\n' "$REPLY" "$2"
 }
 
 status_mark() {
@@ -1695,25 +1991,35 @@ status_mark() {
     if [ "$1" -eq 1 ]; then mark_ok; else mark_warn; fi
 }
 
+LAST_IP4_FWD=""
+LAST_IP_PREF=""
+LAST_SWAP_SUMMARY=""
+
 show_dashboard() {
     local detailed="${1:-0}"
 
     local cc qdisc rmem_max wmem_max udp_min tfo slow_idle lowat file_max ulimit_n ip4_fwd ip6_fwd
-    cc="$(read_sysctl net.ipv4.tcp_congestion_control)"
-    qdisc="$(read_sysctl net.core.default_qdisc)"
-    rmem_max="$(read_sysctl net.core.rmem_max)"
-    wmem_max="$(read_sysctl net.core.wmem_max)"
-    udp_min="$(read_sysctl net.ipv4.udp_rmem_min)"
-    tfo="$(read_sysctl net.ipv4.tcp_fastopen)"
-    slow_idle="$(read_sysctl net.ipv4.tcp_slow_start_after_idle)"
-    lowat="$(read_sysctl net.ipv4.tcp_notsent_lowat)"
-    file_max="$(read_sysctl fs.file-max)"
+    local tcp_mem udp_mem tcp_press="" udp_press=""
+    read_sysctl_v net.ipv4.tcp_congestion_control; cc="$REPLY"
+    read_sysctl_v net.core.default_qdisc; qdisc="$REPLY"
+    read_sysctl_v net.core.rmem_max; rmem_max="$REPLY"
+    read_sysctl_v net.core.wmem_max; wmem_max="$REPLY"
+    read_sysctl_v net.ipv4.udp_rmem_min; udp_min="$REPLY"
+    read_sysctl_v net.ipv4.tcp_fastopen; tfo="$REPLY"
+    read_sysctl_v net.ipv4.tcp_slow_start_after_idle; slow_idle="$REPLY"
+    read_sysctl_v net.ipv4.tcp_notsent_lowat; lowat="$REPLY"
+    read_sysctl_v fs.file-max; file_max="$REPLY"
     ulimit_n="$(ulimit -n 2>/dev/null || echo N/A)"
-    ip4_fwd="$(read_sysctl net.ipv4.ip_forward)"
-    ip6_fwd="$(read_sysctl net.ipv6.conf.all.forwarding)"
+    read_sysctl_v net.ipv4.ip_forward; ip4_fwd="$REPLY"
+    read_sysctl_v net.ipv6.conf.all.forwarding; ip6_fwd="$REPLY"
+    read_sysctl_v net.ipv4.tcp_mem; tcp_mem="$REPLY"
+    read_sysctl_v net.ipv4.udp_mem; udp_mem="$REPLY"
+    read -r _ tcp_press _ <<< "$tcp_mem"
+    read -r _ udp_press _ <<< "$udp_mem"
+    [ "$MEMINFO_LOADED" -eq 1 ] || probe_meminfo
     probe_live_qdisc
     probe_sockstat
-    collect_health
+    collect_health "$cc" "$qdisc" "$tcp_press" "$ulimit_n"
 
     local badge
     if [ -r "$STATE_FILE" ]; then
@@ -1726,17 +2032,26 @@ show_dashboard() {
     fi
 
     local rmem_h="$rmem_max" wmem_h="$wmem_max" lowat_h="$lowat"
-    printf '%s' "$rmem_max" | grep -qE '^[0-9]+$' && rmem_h="$(human_bytes "$rmem_max")"
-    printf '%s' "$wmem_max" | grep -qE '^[0-9]+$' && wmem_h="$(human_bytes "$wmem_max")"
+    if [[ "$rmem_max" =~ ^[0-9]+$ ]]; then human_bytes_v "$rmem_max"; rmem_h="$REPLY"; fi
+    if [[ "$wmem_max" =~ ^[0-9]+$ ]]; then human_bytes_v "$wmem_max"; wmem_h="$REPLY"; fi
     if [ "$lowat" = "4294967295" ]; then
         lowat_h="不限 (内核默认)"
-    elif printf '%s' "$lowat" | grep -qE '^[0-9]+$'; then
-        lowat_h="$(human_bytes "$lowat")"
+    elif [[ "$lowat" =~ ^[0-9]+$ ]]; then
+        human_bytes_v "$lowat"; lowat_h="$REPLY"
     fi
 
-    local tcp_press udp_press
-    tcp_press="$(read_sysctl net.ipv4.tcp_mem | awk '{print $2}')"
-    udp_press="$(read_sysctl net.ipv4.udp_mem | awk '{print $2}')"
+    local tcp_mem_h tcp_press_h udp_mem_h udp_press_h file_max_h ct_summary ip_pref swap_summary
+    pages_to_mib_v "$SOCK_TCP_MEM"; tcp_mem_h="$REPLY"
+    pages_to_mib_v "${tcp_press:-N/A}"; tcp_press_h="$REPLY"
+    pages_to_mib_v "$SOCK_UDP_MEM"; udp_mem_h="$REPLY"
+    pages_to_mib_v "${udp_press:-N/A}"; udp_press_h="$REPLY"
+    fmt_limit_v "$file_max"; file_max_h="$REPLY"
+    get_conntrack_summary_v; ct_summary="$REPLY"
+    get_ip_preference_v; ip_pref="$REPLY"
+    get_swap_summary_v; swap_summary="$REPLY"
+    LAST_IP4_FWD="$ip4_fwd"
+    LAST_IP_PREF="$ip_pref"
+    LAST_SWAP_SUMMARY="$swap_summary"
 
     local cc_ok=0 q_ok=0
     [ "$cc" = "bbr" ] && cc_ok=1
@@ -1750,7 +2065,8 @@ show_dashboard() {
     printf '\n'
     print_hr2
     local title=" net-tune v${SCRIPT_VERSION}  VPS 网络与高并发调优面板"
-    printf '%s%s%s%s\n' "${C_BOLD}" "$(pad_to "$title" 52)" "${C_RESET}" "$badge"
+    pad_to_v "$title" 52
+    printf '%s%s%s%s\n' "${C_BOLD}" "$REPLY" "${C_RESET}" "$badge"
     print_hr2
 
     section_title "系统"
@@ -1762,15 +2078,15 @@ show_dashboard() {
     kv_row "拥塞控制" "$(status_mark "$cc_ok") ${C_BOLD}${cc}${C_RESET}"
     kv_row "队列调度" "$(status_mark "$q_ok") ${C_BOLD}${qdisc}${C_RESET} (网卡实时: ${LIVE_QDISC_LEAF:-N/A})"
     kv_row "Socket 缓冲上限" "读 ${rmem_h} / 写 ${wmem_h} | UDP min ${udp_min} B"
-    kv_row "协议栈内存" "TCP $(pages_to_mib "$SOCK_TCP_MEM") / 压力线 $(pages_to_mib "${tcp_press:-N/A}") | UDP $(pages_to_mib "$SOCK_UDP_MEM") / $(pages_to_mib "${udp_press:-N/A}")"
+    kv_row "协议栈内存" "TCP ${tcp_mem_h} / 压力线 ${tcp_press_h} | UDP ${udp_mem_h} / ${udp_press_h}"
     kv_row "TCP 连接" "活跃 ${SOCK_TCP_INUSE} | TIME_WAIT ${SOCK_TCP_TW}"
     kv_row "TCP 特性" "TFO=${tfo} | 空闲慢启动=${slow_idle} | notsent_lowat=${lowat_h}"
 
     section_title "系统资源"
-    kv_row "文件句柄" "file-max=$(fmt_limit "$file_max") | 当前会话 ulimit -n=${ulimit_n}"
-    kv_row "Conntrack" "$(get_conntrack_summary)"
-    kv_row "IP 转发" "IPv4=${ip4_fwd} IPv6=${ip6_fwd} | 出站 $(get_ip_preference)"
-    kv_row "Swap" "$(get_swap_summary)"
+    kv_row "文件句柄" "file-max=${file_max_h} | 当前会话 ulimit -n=${ulimit_n}"
+    kv_row "Conntrack" "$ct_summary"
+    kv_row "IP 转发" "IPv4=${ip4_fwd} IPv6=${ip6_fwd} | 出站 ${ip_pref}"
+    kv_row "Swap" "$swap_summary"
     printf '\n'
 
     if [ "${#HEALTH_ITEMS[@]}" -eq 0 ]; then
@@ -1796,11 +2112,17 @@ show_dashboard() {
             net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_max_tw_buckets net.ipv4.ip_local_port_range \
             net.ipv4.tcp_mtu_probing net.ipv4.tcp_tw_reuse net.ipv4.tcp_fin_timeout \
             net.ipv4.tcp_syn_retries net.ipv4.tcp_ecn fs.nr_open; do
-            param_row "$k" "$(read_sysctl "$k")"
+            read_sysctl_v "$k"
+            param_row "$k" "$REPLY"
         done
-        param_row "tcp_mem / udp_mem (换算)" "$(mem_triplet_mib "$(read_sysctl net.ipv4.tcp_mem)") | $(mem_triplet_mib "$(read_sysctl net.ipv4.udp_mem)")"
+        local tcp_mem_mib udp_mem_mib
+        mem_triplet_mib_v "$tcp_mem"; tcp_mem_mib="$REPLY"
+        mem_triplet_mib_v "$udp_mem"; udp_mem_mib="$REPLY"
+        param_row "tcp_mem / udp_mem (换算)" "${tcp_mem_mib} | ${udp_mem_mib}"
         if [ -n "$PRIMARY_NIC" ] && [ -r "/sys/class/net/${PRIMARY_NIC}/tx_queue_len" ]; then
-            param_row "${PRIMARY_NIC} tx_queue_len" "$(cat "/sys/class/net/${PRIMARY_NIC}/tx_queue_len" 2>/dev/null || echo N/A)"
+            local tx_qlen=""
+            IFS= read -r tx_qlen < "/sys/class/net/${PRIMARY_NIC}/tx_queue_len" 2>/dev/null || tx_qlen="N/A"
+            param_row "${PRIMARY_NIC} tx_queue_len" "${tx_qlen:-N/A}"
             param_row "${PRIMARY_NIC} 硬件队列 (TX / RX)" "$(nic_queue_count tx) / ${rx_count}"
         fi
         printf '\n'
@@ -1839,14 +2161,36 @@ fetch_url_to_file() {
     return 1
 }
 
+# 安装/更新到 /usr/local/bin/net-tune 时，若系统已有 bash 则将首行改为直连 bash，
+# 跳过每次启动时的 /bin/sh -> exec bash 跳转 (仓库源码仍保留 #!/bin/sh 以兼容 Alpine 管道安装)
+rewrite_installed_shebang() {
+    local file="$1" bash_bin first_line tmp_rw
+    bash_bin="$(command -v bash 2>/dev/null || true)"
+    [ -n "$bash_bin" ] && [ -x "$bash_bin" ] || return 0
+    case "$bash_bin" in
+        /*)
+            first_line=""
+            IFS= read -r first_line < "$file" || return 0
+            if [ "$first_line" = "#!/bin/sh" ]; then
+                tmp_rw="${file}.rw.$$"
+                if { printf '#!%s\n' "$bash_bin"; tail -n +2 "$file"; } > "$tmp_rw"; then
+                    mv -f "$tmp_rw" "$file"
+                else
+                    rm -f "$tmp_rw"
+                fi
+            fi
+            ;;
+    esac
+}
+
 install_cli_command() {
     local quiet="${1:-0}"
     [ "$(id -u)" -ne 0 ] && return 0
 
     mkdir -p /usr/local/bin
 
-    # 若当前已经是从 /usr/local/bin/net-tune 运行，仅确保 /usr/bin 软链存在（兼容 RHEL sudo secure_path）
-    if [ -f "$0" ] && [ "$0" = "$INSTALL_BIN" ]; then
+    # 用 -ef 兼容 /usr/bin/net-tune 软链 (如 RHEL sudo secure_path)，避免每次打开都自我复制
+    if [ -f "$0" ] && [ "$0" -ef "$INSTALL_BIN" ]; then
         if [ ! -e "$SYMLINK_BIN" ] && [ -d /usr/bin ]; then
             ln -sf "$INSTALL_BIN" "$SYMLINK_BIN" 2>/dev/null || true
         fi
@@ -1854,8 +2198,11 @@ install_cli_command() {
         return 0
     fi
 
-    local tmp_bin="/usr/local/bin/.net-tune.tmp.$$"
-    if [ -f "$0" ] && head -n 1 "$0" 2>/dev/null | grep -q '^#!'; then
+    local tmp_bin="/usr/local/bin/.net-tune.tmp.$$" first_line=""
+    if [ -f "$0" ]; then
+        IFS= read -r first_line < "$0" 2>/dev/null || first_line=""
+    fi
+    if [[ "$first_line" == '#!'* ]]; then
         cp -f "$0" "$tmp_bin"
     else
         # 通过 bash <(curl ...) 或 curl ... | bash 运行时，从 GitHub 拉取完整脚本持久化
@@ -1867,6 +2214,7 @@ install_cli_command() {
     fi
 
     if [ -s "$tmp_bin" ] && bash -n "$tmp_bin" >/dev/null 2>&1; then
+        rewrite_installed_shebang "$tmp_bin"
         chmod 0755 "$tmp_bin"
         mv -f "$tmp_bin" "$INSTALL_BIN"
         if { [ ! -e "$SYMLINK_BIN" ] || [ -L "$SYMLINK_BIN" ]; } && [ -d /usr/bin ]; then
@@ -1891,7 +2239,9 @@ update_cli_command() {
         return 1
     fi
 
-    if ! head -n 1 "$tmp_bin" 2>/dev/null | grep -q '^#!' || ! bash -n "$tmp_bin" >/dev/null 2>&1; then
+    local first_line=""
+    IFS= read -r first_line < "$tmp_bin" 2>/dev/null || first_line=""
+    if [[ "$first_line" != '#!'* ]] || ! bash -n "$tmp_bin" >/dev/null 2>&1; then
         rm -f "$tmp_bin"
         log_err "下载的文件格式或语法校验未通过，已中止更新。"
         return 1
@@ -1899,6 +2249,7 @@ update_cli_command() {
 
     local new_ver
     new_ver="$(sed -n 's/^readonly SCRIPT_VERSION="\([^"]*\)".*/\1/p' "$tmp_bin" | head -n 1)"
+    rewrite_installed_shebang "$tmp_bin"
     mkdir -p /usr/local/bin
     chmod 0755 "$tmp_bin"
     mv -f "$tmp_bin" "$INSTALL_BIN"
@@ -1937,12 +2288,20 @@ run_full_tune() {
     local bw="${3:-1000}"
     local rtt="${4:-150}"
 
+    DEFER_SYSTEMD_RELOAD=1
     step_title 1 3 "协议栈参数 — $(profile_label "$profile")"
-    apply_network_profile "$profile" "$qdisc" "$bw" "$rtt" || return 1
+    if ! apply_network_profile "$profile" "$qdisc" "$bw" "$rtt"; then
+        DEFER_SYSTEMD_RELOAD=0
+        return 1
+    fi
     step_title 2 3 "全局文件句柄上限"
     apply_ulimit_tuning
     step_title 3 3 "网卡队列与 RPS/RFS"
     apply_nic_tuning
+    DEFER_SYSTEMD_RELOAD=0
+    if [ "$INIT_SYSTEM" = "systemd" ]; then
+        systemctl daemon-reexec >/dev/null 2>&1 || systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
     printf '\n  %s%s 全部完成。%s 可随时通过菜单 11 或 net-tune --rollback 一键还原。\n' "${C_GREEN}${C_BOLD}" "$SYM_OK" "${C_RESET}"
 }
 
@@ -2025,7 +2384,7 @@ menu_bdp_wizard() {
 }
 
 valid_int_range() {
-    printf '%s' "$1" | grep -qE '^[0-9]{1,9}$' && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+    [[ "$1" =~ ^[0-9]{1,9}$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
 menu_switch_qdisc() {
@@ -2141,12 +2500,18 @@ interactive_loop() {
     # 首次进入面板时自动注册 /usr/local/bin/net-tune 全局快捷命令
     if [ ! -x "$INSTALL_BIN" ]; then
         install_cli_command 0 || true
-    else
+    elif ! [ "$0" -ef "$INSTALL_BIN" ] || { [ ! -e "$SYMLINK_BIN" ] && [ -d /usr/bin ]; }; then
         install_cli_command 1 || true
     fi
 
+    # main() 进入前刚执行过 detect_environment，首轮跳过重复探测，后续操作完成后再刷新
+    local first_render=1
     while true; do
-        detect_environment
+        if [ "$first_render" -eq 1 ]; then
+            first_render=0
+        else
+            detect_environment
+        fi
         clear_screen
         show_dashboard 0
         print_main_menu
@@ -2163,10 +2528,15 @@ interactive_loop() {
             3)  menu_apply_profile "udp" "fq" ;;
             4)  menu_switch_qdisc || true ;;
             5)
+                DEFER_SYSTEMD_RELOAD=1
                 step_title 1 2 "全局文件句柄上限"
                 apply_ulimit_tuning
                 step_title 2 2 "网卡队列与 RPS/RFS"
                 apply_nic_tuning
+                DEFER_SYSTEMD_RELOAD=0
+                if [ "$INIT_SYSTEM" = "systemd" ]; then
+                    systemctl daemon-reexec >/dev/null 2>&1 || systemctl daemon-reload >/dev/null 2>&1 || true
+                fi
                 ;;
             6)  tune_conntrack_explicit || true ;;
             7)  menu_forward || true ;;
@@ -2204,7 +2574,8 @@ interactive_loop() {
 menu_item() {
     local num="$1" color="$2" title="$3" desc="${4:-}"
     if [ -n "$desc" ]; then
-        printf '   %s%3s)%s %s %s%s%s\n' "$color" "$num" "${C_RESET}" "$(pad_to "$title" 30)" "${C_DIM}" "$desc" "${C_RESET}"
+        pad_to_v "$title" 30
+        printf '   %s%3s)%s %s %s%s%s\n' "$color" "$num" "${C_RESET}" "$REPLY" "${C_DIM}" "$desc" "${C_RESET}"
     else
         printf '   %s%3s)%s %s\n' "$color" "$num" "${C_RESET}" "$title"
     fi
@@ -2212,6 +2583,19 @@ menu_item() {
 
 print_main_menu() {
     local g="${C_GREEN}${C_BOLD}" c="${C_CYAN}" y="${C_YELLOW}" r="${C_RED}" b="${C_BLUE}"
+    local fwd_v="${LAST_IP4_FWD:-}" ip_pref_v="${LAST_IP_PREF:-}" swap_v="${LAST_SWAP_SUMMARY:-}"
+    if [ -z "$fwd_v" ]; then
+        read_sysctl_v net.ipv4.ip_forward
+        fwd_v="$REPLY"
+    fi
+    if [ -z "$ip_pref_v" ]; then
+        get_ip_preference_v
+        ip_pref_v="$REPLY"
+    fi
+    if [ -z "$swap_v" ]; then
+        get_swap_summary_v
+        swap_v="$REPLY"
+    fi
     section_title "一键调优 (BBR + 自适应缓冲 + 句柄 + 网卡)"
     menu_item 1 "$g" "均衡通用档 ${C_GREEN}(推荐)${C_RESET}" "新机首选，适合绝大多数代理 / 反代"
     menu_item 2 "$g" "BDP 精准计算档" "输入带宽与 RTT 精准算参 (跨国大带宽)"
@@ -2220,9 +2604,9 @@ print_main_menu() {
     menu_item 4 "$c" "切换拥塞控制与队列算法" "BBR / Cubic + FQ / CAKE / FQ_PIE"
     menu_item 5 "$c" "文件句柄 + 网卡多队列优化" "ulimit / txqueuelen / RPS"
     menu_item 6 "$c" "Conntrack 连接跟踪扩容" "中转 / 防火墙防满表断流"
-    menu_item 7 "$c" "IPv4 / IPv6 流量转发" "当前 IPv4=$(read_sysctl net.ipv4.ip_forward)"
-    menu_item 8 "$c" "出站 IPv4 / IPv6 优先级" "当前 $(get_ip_preference)"
-    menu_item 9 "$c" "Swap 虚拟内存管理" "$(get_swap_summary)"
+    menu_item 7 "$c" "IPv4 / IPv6 流量转发" "当前 IPv4=${fwd_v}"
+    menu_item 8 "$c" "出站 IPv4 / IPv6 优先级" "当前 ${ip_pref_v}"
+    menu_item 9 "$c" "Swap 虚拟内存管理" "${swap_v}"
     section_title "维护"
     menu_item 10 "$y" "详细体检报告"
     menu_item 11 "$r" "一键回滚默认配置" "保留 net-tune 命令，仅还原系统参数"
@@ -2459,13 +2843,14 @@ main() {
         require_root
         if [ ! -x "$INSTALL_BIN" ]; then
             install_cli_command 0 || true
-        else
+        elif ! [ "$0" -ef "$INSTALL_BIN" ] || { [ ! -e "$SYMLINK_BIN" ] && [ -d /usr/bin ]; }; then
             install_cli_command 1 || true
         fi
         run_full_tune "$target_profile" "$target_qdisc" "$bw_mbps" "$rtt_ms"
     elif [ -n "$target_qdisc" ]; then
         local cur_cc
-        cur_cc="$(read_sysctl net.ipv4.tcp_congestion_control)"
+        read_sysctl_v net.ipv4.tcp_congestion_control
+        cur_cc="$REPLY"
         [ "$cur_cc" = "N/A" ] && cur_cc="bbr"
         switch_cc_qdisc "$cur_cc" "$target_qdisc"
     fi
